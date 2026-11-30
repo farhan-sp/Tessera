@@ -23,8 +23,15 @@ export async function POST(
     // Skenario: Pemecahan Shamir (N bagian, ambang K)
     case "shamir-split": {
       const secret = body.secret || "Rahasia Super Sensitif 2026";
-      const n = Number(body.n) || 5;
-      const k = Number(body.k) || 3;
+      const n = body.n !== undefined ? Number(body.n) : 5;
+      const k = body.k !== undefined ? Number(body.k) : 3;
+
+      if (!Number.isInteger(n) || !Number.isInteger(k) || k < 2 || n < k || n > 255) {
+        return NextResponse.json(
+          { status: "FAIL", error: "Parameter tidak valid: harus memenuhi 2 ≤ K ≤ N ≤ 255" },
+          { status: 400 }
+        );
+      }
 
       const raw = new TextEncoder().encode(secret);
       const payload = wrapPayload({ type: "text" }, raw);
@@ -46,9 +53,29 @@ export async function POST(
     // Skenario: Rekonstruksi Shamir (Ambang K terpenuhi atau kurang)
     case "shamir-combine": {
       const secret = body.secret || "Kunci Master: A998-FBC2-1092";
-      const n = Number(body.n) || 5;
-      const k = Number(body.k) || 3;
-      const testSharesCount = Number(body.testSharesCount ?? k);
+      const n = body.n !== undefined ? Number(body.n) : 5;
+      const k = body.k !== undefined ? Number(body.k) : 3;
+      const testSharesCount =
+        body.testSharesCount !== undefined ? Number(body.testSharesCount) : k;
+
+      if (
+        !Number.isInteger(n) ||
+        !Number.isInteger(k) ||
+        k < 2 ||
+        n < k ||
+        n > 255 ||
+        !Number.isInteger(testSharesCount) ||
+        testSharesCount < 1 ||
+        testSharesCount > n
+      ) {
+        return NextResponse.json(
+          {
+            status: "FAIL",
+            error: "Parameter tidak valid: pastikan 2 ≤ K ≤ N ≤ 255 dan 1 ≤ testSharesCount ≤ N",
+          },
+          { status: 400 }
+        );
+      }
 
       const raw = new TextEncoder().encode(secret);
       const payload = wrapPayload({ type: "text" }, raw);
@@ -159,8 +186,18 @@ export async function POST(
 
     // Skenario: Validasi batas ukuran payload (Maks 256 KB)
     case "payload-size": {
-      const sizeKB = Number(body.sizeKB) || 300;
-      const byteLength = sizeKB * 1024;
+      const sizeKB = body.sizeKB !== undefined ? Number(body.sizeKB) : 300;
+      const MAX_TEST_KB = 1024; // Batas alokasi pengujian aman 1 MB
+      if (!Number.isFinite(sizeKB) || sizeKB <= 0 || sizeKB > MAX_TEST_KB) {
+        return NextResponse.json(
+          {
+            status: "FAIL",
+            error: `sizeKB tidak valid: harus antara 1 dan ${MAX_TEST_KB} KB`,
+          },
+          { status: 400 }
+        );
+      }
+      const byteLength = Math.floor(sizeKB * 1024);
       const MAX_BYTES = 256 * 1024; // 256 KB
 
       const dummy = new Uint8Array(byteLength);
@@ -232,8 +269,24 @@ export async function POST(
 
     // Skenario: Uji ketahanan kombinatorial lengkap (2^N - 1 kombinasi)
     case "combinatorial": {
-      const n = Number(body.n) || 5;
-      const k = Number(body.k) || 3;
+      const n = body.n !== undefined ? Number(body.n) : 5;
+      const k = body.k !== undefined ? Number(body.k) : 3;
+      const MAX_COMBINATORIAL_N = 12;
+      if (
+        !Number.isInteger(n) ||
+        !Number.isInteger(k) ||
+        k < 2 ||
+        n < k ||
+        n > MAX_COMBINATORIAL_N
+      ) {
+        return NextResponse.json(
+          {
+            status: "FAIL",
+            error: `Parameter tidak valid: 2 ≤ K ≤ N ≤ ${MAX_COMBINATORIAL_N}`,
+          },
+          { status: 400 }
+        );
+      }
       const secret = "Test Kombinatorial Capstone 2026";
 
       const raw = new TextEncoder().encode(secret);

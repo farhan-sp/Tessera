@@ -6,6 +6,7 @@
  */
 
 const POLY = 0x11b;
+const MAX_RANDOM_CHUNK = 65536;
 
 // --- Aritmetika GF(256) ---
 
@@ -13,7 +14,7 @@ function gfAdd(a: number, b: number): number {
   return a ^ b;
 }
 
-function gfMul(a: number, b: number): number {
+function gfMulBitwise(a: number, b: number): number {
   let p = 0;
   let hi: number;
   for (let i = 0; i < 8; i++) {
@@ -26,19 +27,40 @@ function gfMul(a: number, b: number): number {
   return p;
 }
 
-function gfPow(base: number, exp: number): number {
-  let result = 1;
-  for (let i = 0; i < exp; i++) result = gfMul(result, base);
-  return result;
+// Tabel eksponensial dan logaritma di GF(256) menggunakan generator primitif 0x03 (orde 255)
+const GF_EXP = new Uint8Array(512);
+const GF_LOG = new Uint8Array(256);
+{
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    GF_EXP[i] = x;
+    GF_EXP[i + 255] = x;
+    GF_LOG[x] = i;
+    x = gfMulBitwise(x, 3);
+  }
+}
+
+function gfMul(a: number, b: number): number {
+  if (a === 0 || b === 0) return 0;
+  return GF_EXP[GF_LOG[a] + GF_LOG[b]];
 }
 
 function gfInv(a: number): number {
   if (a === 0) throw new Error("GF invers dari 0 tidak terdefinisi");
-  return gfPow(a, 254); // Fermat: a^(2^8 - 2) = a^-1 di GF(256)
+  return GF_EXP[255 - GF_LOG[a]];
 }
 
 function gfDiv(a: number, b: number): number {
-  return gfMul(a, gfInv(b));
+  const inv = gfInv(b);
+  return gfMul(a, inv);
+}
+
+// Mengisi buffer acak kriptografis dalam potongan maks 65.536 byte (batas Web Crypto API)
+function fillRandomBytes(buf: Uint8Array): void {
+  for (let offset = 0; offset < buf.length; offset += MAX_RANDOM_CHUNK) {
+    const end = Math.min(offset + MAX_RANDOM_CHUNK, buf.length);
+    crypto.getRandomValues(buf.subarray(offset, end));
+  }
 }
 
 // Evaluasi polinom di titik x
@@ -72,15 +94,18 @@ export function split(secret: Uint8Array, n: number, k: number): Share[] {
     y: new Uint8Array(len),
   }));
 
-  const coeffBuf = new Uint8Array(k - 1);
+  const randomBytes = new Uint8Array(len * (k - 1));
+  fillRandomBytes(randomBytes);
+
+  const coeffs = new Uint8Array(k);
 
   for (let byteIdx = 0; byteIdx < len; byteIdx++) {
-    // Koefisien acak kriptografis
-    crypto.getRandomValues(coeffBuf);
     // coeffs[0] = byte rahasia, coeffs[1..k-1] = acak
-    const coeffs = new Uint8Array(k);
     coeffs[0] = secret[byteIdx];
-    for (let i = 1; i < k; i++) coeffs[i] = coeffBuf[i - 1];
+    const randOffset = byteIdx * (k - 1);
+    for (let i = 1; i < k; i++) {
+      coeffs[i] = randomBytes[randOffset + i - 1];
+    }
 
     for (let si = 0; si < n; si++) {
       shares[si].y[byteIdx] = evalPoly(coeffs, shares[si].x);
@@ -97,22 +122,43 @@ export function combine(shares: Share[]): Uint8Array {
   if (shares.length === 0) throw new Error("Tidak ada bagian yang diberikan");
 
   const len = shares[0].y.length;
+  const seenX = new Set<number>();
+
+  for (const share of shares) {
+    if (!Number.isInteger(share.x) || share.x < 1 || share.x > 255) {
+      throw new Error(`Indeks bagian (x=${share.x}) tidak valid`);
+    }
+    if (seenX.has(share.x)) {
+      throw new Error("Terdapat indeks bagian (x) yang duplikat");
+    }
+    seenX.add(share.x);
+    if (share.y.length !== len) {
+      throw new Error("Panjang data antar bagian tidak sama");
+    }
+  }
+
+  const k = shares.length;
+  // Precompute basis Lagrange l_i(0) yang hanya bergantung pada koordinat x
+  const lagrangeCoeffs = new Uint8Array(k);
+  for (let i = 0; i < k; i++) {
+    let num = 1;
+    let den = 1;
+    for (let j = 0; j < k; j++) {
+      if (i === j) continue;
+      // num *= (0 - x_j) = x_j  (di GF(256), -x = x)
+      num = gfMul(num, shares[j].x);
+      // den *= (x_i - x_j)
+      den = gfMul(den, gfAdd(shares[i].x, shares[j].x));
+    }
+    lagrangeCoeffs[i] = gfDiv(num, den);
+  }
+
   const secret = new Uint8Array(len);
 
   for (let byteIdx = 0; byteIdx < len; byteIdx++) {
-    // Interpolasi Lagrange di x=0
     let value = 0;
-    for (let i = 0; i < shares.length; i++) {
-      let num = shares[i].y[byteIdx];
-      let den = 1;
-      for (let j = 0; j < shares.length; j++) {
-        if (i === j) continue;
-        // num *= (0 - x_j) = x_j  (di GF(256), -x = x)
-        num = gfMul(num, shares[j].x);
-        // den *= (x_i - x_j)
-        den = gfMul(den, gfAdd(shares[i].x, shares[j].x));
-      }
-      value = gfAdd(value, gfDiv(num, den));
+    for (let i = 0; i < k; i++) {
+      value ^= gfMul(shares[i].y[byteIdx], lagrangeCoeffs[i]);
     }
     secret[byteIdx] = value;
   }

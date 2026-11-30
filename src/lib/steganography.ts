@@ -7,6 +7,12 @@
 
 import { type Share } from "./shamir";
 import { buildHeader, parseHeader, type EmbedHeader } from "./utils";
+import { calculatePSNRAndMSE, type StegoMetrics } from "./metrics";
+
+export interface EmbedResult {
+  blob: Blob;
+  metrics: StegoMetrics;
+}
 
 /** Hasil ekstraksi dari satu gambar PNG */
 export interface ExtractResult {
@@ -14,17 +20,36 @@ export interface ExtractResult {
   shareData: Uint8Array;
 }
 
-/** Menulis bit ke stream bit LSB (R,G,B per piksel) */
-function writeBits(pixels: Uint8ClampedArray, bitOffset: number, data: Uint8Array): void {
+const MAX_RANDOM_CHUNK = 65536;
+
+/** Mengisi buffer acak kriptografis dalam potongan maks 65.536 byte */
+function fillRandomBytes(buf: Uint8Array): void {
+  for (let offset = 0; offset < buf.length; offset += MAX_RANDOM_CHUNK) {
+    const end = Math.min(offset + MAX_RANDOM_CHUNK, buf.length);
+    crypto.getRandomValues(buf.subarray(offset, end));
+  }
+}
+
+/** Menulis bit ke stream bit LSB (R,G,B per piksel) dengan batas maksimal bit */
+function writeBits(
+  pixels: Uint8ClampedArray,
+  bitOffset: number,
+  data: Uint8Array,
+  maxBits?: number
+): void {
+  const limit = Math.min(maxBits ?? data.length * 8, data.length * 8);
   let bit = bitOffset;
-  for (let i = 0; i < data.length; i++) {
-    for (let b = 7; b >= 0; b--) {
+  let written = 0;
+  for (let i = 0; i < data.length && written < limit; i++) {
+    for (let b = 7; b >= 0 && written < limit; b--) {
       const pixelIdx = Math.floor(bit / 3);
       const channelIdx = bit % 3; // 0=R, 1=G, 2=B
       const baseIdx = pixelIdx * 4 + channelIdx;
+      if (baseIdx >= pixels.length) return;
       const dataBit = (data[i] >> b) & 1;
       pixels[baseIdx] = (pixels[baseIdx] & 0xfe) | dataBit;
       bit++;
+      written++;
     }
   }
 }
@@ -76,7 +101,7 @@ export async function embedShare(
   n: number,
   k: number,
   setId: Uint8Array
-): Promise<Blob> {
+): Promise<EmbedResult> {
   // Hitung kebutuhan kapasitas
   const header = buildHeader(setId, n, k, share.x, share.y.length);
   const totalBytes = header.length + share.y.length;
@@ -109,6 +134,8 @@ export async function embedShare(
   }
 
   const pixels = imageData.data;
+  // Klon piksel asli untuk menghitung metrik PSNR dan MSE
+  const originalPixels = new Uint8ClampedArray(pixels);
 
   // Tulis header lalu data bagian
   writeBits(pixels, 0, header);
@@ -118,17 +145,22 @@ export async function embedShare(
   const usedBits = totalBitsNeeded;
   const totalBitsAvail = (imageData.width * imageData.height) * 3;
   if (usedBits < totalBitsAvail) {
-    const paddingBytes = Math.ceil((totalBitsAvail - usedBits) / 8);
+    const remainingBits = totalBitsAvail - usedBits;
+    const paddingBytes = Math.ceil(remainingBits / 8);
     const padding = new Uint8Array(paddingBytes);
-    crypto.getRandomValues(padding);
-    writeBits(pixels, usedBits, padding);
+    fillRandomBytes(padding);
+    writeBits(pixels, usedBits, padding, remainingBits);
   }
+
+  const metrics = calculatePSNRAndMSE(originalPixels, pixels);
 
   // Export PNG
   const canvas = new OffscreenCanvas(imageData.width, imageData.height);
   const ctx = canvas.getContext("2d")!;
   ctx.putImageData(imageData, 0, 0);
-  return canvas.convertToBlob({ type: "image/png" });
+  const blob = await canvas.convertToBlob({ type: "image/png" });
+
+  return { blob, metrics };
 }
 
 /**
@@ -145,11 +177,16 @@ export async function extractShare(pngBlob: Blob): Promise<ExtractResult | null>
   bitmap.close();
 
   const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  const totalBitsAvail = canvas.width * canvas.height * 3;
+  if (totalBitsAvail < 13 * 8) return null;
 
   // Baca 13 byte header
   const headerBytes = readBits(pixels, 0, 13);
   const header = parseHeader(headerBytes);
   if (!header) return null; // Bukan gambar yang valid
+
+  // Pastikan panjang data header muat dalam kapasitas gambar
+  if ((13 + header.dataLength) * 8 > totalBitsAvail) return null;
 
   // Baca data bagian
   const shareData = readBits(pixels, 13 * 8, header.dataLength);

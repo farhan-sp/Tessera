@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import {
   UploadCloud,
   FileCheck2,
@@ -22,6 +22,13 @@ import {
   formatSetId,
   downloadBlob,
 } from "@/lib/utils";
+import EvaluationPanel, { type EvaluationData } from "./EvaluationPanel";
+import {
+  computeSHA256Hex,
+  calculateBitErrorRate,
+  calculateLevenshteinAndCER,
+  calculateShannonEntropy,
+} from "@/lib/metrics";
 
 interface InspectedFile {
   file: File;
@@ -44,6 +51,16 @@ export default function RecoverTab() {
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
 
+  // Evaluasi kuantitatif
+  const [evalData, setEvalData] = useState<EvaluationData | null>(null);
+  const [referenceText, setReferenceText] = useState("");
+  const [showRefInput, setShowRefInput] = useState(false);
+  const [recoveredRaw, setRecoveredRaw] = useState<{
+    data: Uint8Array;
+    text?: string;
+    sha256Original?: string;
+  } | null>(null);
+
   // Hasil pemulihan
   const [result, setResult] = useState<{
     type: "text" | "image";
@@ -52,90 +69,133 @@ export default function RecoverTab() {
     filename?: string;
   } | null>(null);
 
-  // Inspeksi otomatis setiap kali berkas dipilih/dijatuhkan
+  const inspectSeqRef = useRef(0);
+  const resultUrlRef = useRef<string | null>(null);
+
+  const revokeResultUrl = useCallback(() => {
+    if (resultUrlRef.current) {
+      URL.revokeObjectURL(resultUrlRef.current);
+      resultUrlRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
-    if (files.length === 0) {
+    return () => revokeResultUrl();
+  }, [revokeResultUrl]);
+
+  const resetRecoveryState = useCallback(() => {
+    revokeResultUrl();
+    setResult(null);
+    setEvalData(null);
+    setRecoveredRaw(null);
+    setReferenceText("");
+    setShowRefInput(false);
+  }, [revokeResultUrl]);
+
+  const inspectFiles = useCallback(async (nextFiles: File[]) => {
+    const seq = ++inspectSeqRef.current;
+    if (nextFiles.length === 0) {
       setInspected([]);
+      setIsInspecting(false);
       return;
     }
 
-    let isMounted = true;
     setIsInspecting(true);
+    const results: InspectedFile[] = [];
 
-    const inspectAll = async () => {
-      const results: InspectedFile[] = [];
-
-      for (const file of files) {
-        try {
-          const blob = new Blob([await file.arrayBuffer()], { type: file.type });
-          const res = await extractShare(blob);
-          if (res) {
-            results.push({
-              file,
-              valid: true,
-              x: res.header.x,
-              n: res.header.n,
-              k: res.header.k,
-              setId: res.header.setId,
-              data: res.shareData,
-            });
-          } else {
-            results.push({
-              file,
-              valid: false,
-              error: "Bukan gambar Tessera yang valid",
-            });
-          }
-        } catch {
+    for (const file of nextFiles) {
+      try {
+        const blob = new Blob([await file.arrayBuffer()], { type: file.type });
+        const res = await extractShare(blob);
+        if (res) {
+          results.push({
+            file,
+            valid: true,
+            x: res.header.x,
+            n: res.header.n,
+            k: res.header.k,
+            setId: res.header.setId,
+            data: res.shareData,
+          });
+        } else {
           results.push({
             file,
             valid: false,
-            error: "Gagal membaca berkas",
+            error: "Bukan gambar Tessera yang valid",
           });
         }
+      } catch {
+        results.push({
+          file,
+          valid: false,
+          error: "Gagal membaca berkas",
+        });
       }
+    }
 
-      if (isMounted) {
-        setInspected(results);
-        setIsInspecting(false);
+    if (seq === inspectSeqRef.current) {
+      setInspected(results);
+      setIsInspecting(false);
+    }
+  }, []);
+
+  const mergeFiles = (prevFiles: File[], incoming: File[]): File[] => {
+    const seen = new Set(prevFiles.map((f) => `${f.name}:${f.size}:${f.lastModified}`));
+    const merged = [...prevFiles];
+    for (const f of incoming) {
+      const key = `${f.name}:${f.size}:${f.lastModified}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(f);
       }
-    };
-
-    inspectAll();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [files]);
+    }
+    return merged;
+  };
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
     if (e.dataTransfer.files?.length) {
       const newFiles = Array.from(e.dataTransfer.files).filter(
-        (f) => f.type === "image/png" || f.name.endsWith(".png")
+        (f) => f.type === "image/png" || f.name.toLowerCase().endsWith(".png")
       );
       if (newFiles.length === 0) {
         setError("Silakan masukkan berkas berekstensi .PNG");
         return;
       }
-      setFiles(newFiles);
-      setResult(null);
+      const nextFiles = mergeFiles(files, newFiles);
+      setFiles(nextFiles);
+      resetRecoveryState();
       setError("");
+      void inspectFiles(nextFiles);
     }
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files?.length) {
-      setFiles(Array.from(e.target.files));
-      setResult(null);
+      const incoming = Array.from(e.target.files);
+      const nextFiles = mergeFiles(files, incoming);
+      setFiles(nextFiles);
+      resetRecoveryState();
       setError("");
+      void inspectFiles(nextFiles);
     }
+    e.target.value = "";
   };
 
   const handleRemoveFile = (index: number) => {
-    setFiles((prev) => prev.filter((_, i) => i !== index));
-    setResult(null);
+    const nextFiles = files.filter((_, i) => i !== index);
+    setFiles(nextFiles);
+    resetRecoveryState();
+    setError("");
+    void inspectFiles(nextFiles);
+  };
+
+  const handleClearFiles = () => {
+    setFiles([]);
+    resetRecoveryState();
+    setError("");
+    void inspectFiles([]);
   };
 
   // Validasi status saat ini
@@ -143,11 +203,16 @@ export default function RecoverTab() {
   const firstShare = validShares[0];
   const requiredK = firstShare?.k ?? 0;
   const totalN = firstShare?.n ?? 0;
-  const currentSetIdStr = firstShare?.setId ? formatSetId(firstShare.setId) : "";
 
-  // Cek konsistensi Set ID
+  // Cek konsistensi Set ID, skema N/K, dan panjang data antar share
   const isSetConsistent = validShares.every(
-    (s) => s.setId && firstShare?.setId && uint8Equal(s.setId, firstShare.setId)
+    (s) =>
+      s.setId &&
+      firstShare?.setId &&
+      uint8Equal(s.setId, firstShare.setId) &&
+      s.n === firstShare.n &&
+      s.k === firstShare.k &&
+      s.data?.length === firstShare.data?.length
   );
 
   // Cek keunikan x
@@ -156,13 +221,14 @@ export default function RecoverTab() {
 
   const handleRecover = useCallback(async () => {
     setError("");
+    revokeResultUrl();
     setResult(null);
     setLoading(true);
 
     try {
       if (!isSetConsistent) {
         throw new Error(
-          "Berkas gambar berasal dari set rahasia yang berbeda. Pastikan semua gambar berasal dari pembagian yang sama."
+          "Berkas gambar berasal dari set rahasia atau skema yang berbeda. Pastikan semua gambar berasal dari pembagian yang sama."
         );
       }
 
@@ -188,12 +254,31 @@ export default function RecoverTab() {
       const payload = combine(sharesToUse);
       const { meta, data } = unwrapPayload(payload);
 
+      // Hitung metrik evaluasi
+      const recoveredSha256 = await computeSHA256Hex(data);
+      const hashMatched = meta.sha256 ? recoveredSha256 === meta.sha256 : true;
+      const avgEntropy = Number(
+        (
+          sharesToUse.reduce((acc, s) => acc + calculateShannonEntropy(s.y), 0) /
+          sharesToUse.length
+        ).toFixed(4)
+      );
+
+      let textContent = "";
+      let textMetrics = undefined;
+      let binaryMetrics = undefined;
+
       if (meta.type === "text") {
-        const text = new TextDecoder().decode(data);
-        setResult({ type: "text", content: text });
+        textContent = new TextDecoder().decode(data);
+        setResult({ type: "text", content: textContent });
+        if (referenceText.trim()) {
+          textMetrics = calculateLevenshteinAndCER(referenceText, textContent);
+          binaryMetrics = calculateBitErrorRate(new TextEncoder().encode(referenceText), data);
+        }
       } else {
         const blob = new Blob([data as unknown as BlobPart], { type: meta.mimeType ?? "image/png" });
         const url = URL.createObjectURL(blob);
+        resultUrlRef.current = url;
         setResult({
           type: "image",
           content: url,
@@ -201,17 +286,86 @@ export default function RecoverTab() {
           filename: meta.filename ?? "recovered-image.png",
         });
       }
+
+      const isExactMatch = hashMatched && (textMetrics ? textMetrics.isExactMatch : true);
+
+      setRecoveredRaw({
+        data,
+        text: textContent,
+        sha256Original: meta.sha256,
+      });
+
+      setEvalData({
+        title: "Tolak Ukur Integritas Data & Model Shamir",
+        shamir: {
+          k: requiredK,
+          n: totalN,
+          usedShares: sharesToUse.length,
+          avgEntropy,
+        },
+        fidelity: {
+          isExactMatch,
+          sha256Original: meta.sha256 || recoveredSha256,
+          sha256Recovered: recoveredSha256,
+          binary: binaryMetrics,
+          text: textMetrics,
+        },
+      });
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
-  }, [validShares, isSetConsistent, uniqueXCount, requiredK]);
+  }, [validShares, isSetConsistent, uniqueXCount, requiredK, totalN, referenceText, revokeResultUrl]);
 
   const copyText = (text: string) => {
     navigator.clipboard.writeText(text);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleReferenceTextChange = (refStr: string) => {
+    setReferenceText(refStr);
+    if (result?.type === "text" && recoveredRaw?.text !== undefined) {
+      if (!refStr.trim()) {
+        setEvalData((prev) => {
+          if (!prev?.fidelity) return prev;
+          const hashMatched = recoveredRaw.sha256Original
+            ? prev.fidelity.sha256Recovered === recoveredRaw.sha256Original
+            : true;
+          return {
+            ...prev,
+            fidelity: {
+              ...prev.fidelity,
+              text: undefined,
+              binary: undefined,
+              isExactMatch: hashMatched,
+            },
+          };
+        });
+        return;
+      }
+      const textMetrics = calculateLevenshteinAndCER(refStr, recoveredRaw.text);
+      const binaryMetrics = calculateBitErrorRate(
+        new TextEncoder().encode(refStr),
+        recoveredRaw.data
+      );
+      setEvalData((prev) => {
+        if (!prev?.fidelity) return prev;
+        const hashMatched = recoveredRaw.sha256Original
+          ? prev.fidelity.sha256Recovered === recoveredRaw.sha256Original
+          : true;
+        return {
+          ...prev,
+          fidelity: {
+            ...prev.fidelity,
+            text: textMetrics,
+            binary: binaryMetrics,
+            isExactMatch: textMetrics.isExactMatch && hashMatched,
+          },
+        };
+      });
+    }
   };
 
   return (
@@ -266,12 +420,21 @@ export default function RecoverTab() {
             <span className="font-semibold uppercase tracking-wider text-zinc-500">
               Berkas Terdeteksi ({validShares.length} / {files.length} Valid)
             </span>
-            {isInspecting && (
-              <span className="flex items-center gap-1 text-zinc-400">
-                <RefreshCw className="h-3 w-3 animate-spin" />
-                Mengekstrak bit LSB...
-              </span>
-            )}
+            <div className="flex items-center gap-3">
+              {isInspecting && (
+                <span className="flex items-center gap-1 text-zinc-400">
+                  <RefreshCw className="h-3 w-3 animate-spin" />
+                  Mengekstrak bit LSB...
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={handleClearFiles}
+                className="text-[11px] font-medium text-zinc-500 hover:text-red-600 transition-colors"
+              >
+                Hapus Semua
+              </button>
+            </div>
           </div>
 
           <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200 bg-white overflow-hidden">
@@ -429,6 +592,37 @@ export default function RecoverTab() {
               </button>
             </div>
           )}
+
+          {/* Opsi Uji Kemiripan Teks Referensi */}
+          {result.type === "text" && (
+            <div className="border-t border-emerald-200/80 pt-2.5">
+              <button
+                type="button"
+                onClick={() => setShowRefInput(!showRefInput)}
+                className="text-[11px] font-medium text-emerald-800 hover:text-emerald-900 flex items-center gap-1 underline underline-offset-2"
+              >
+                {showRefInput ? "Sembunyikan Pembanding Teks" : "+ Uji Kemiripan Teks Referensi (Levenshtein & CER)"}
+              </button>
+
+              {showRefInput && (
+                <div className="mt-2 space-y-1.5">
+                  <label className="text-[10px] text-zinc-500">
+                    Tempel teks asli untuk menghitung Levenshtein Distance & Character Error Rate (CER) secara langsung:
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={referenceText}
+                    onChange={(e) => handleReferenceTextChange(e.target.value)}
+                    placeholder="Tempel teks referensi pembanding..."
+                    className="w-full rounded-lg border border-zinc-200 bg-white p-2 text-xs font-mono text-zinc-800 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Panel Evaluasi Metrik */}
+          {evalData && <EvaluationPanel data={evalData} />}
         </div>
       )}
     </div>

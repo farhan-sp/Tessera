@@ -11,6 +11,8 @@ interface ShareCardProps {
   blob: Blob;
   isLost: boolean;
   onToggleLost: (index: number) => void;
+  psnr?: number;
+  mse?: number;
 }
 
 export default function ShareCard({
@@ -21,6 +23,8 @@ export default function ShareCard({
   blob,
   isLost,
   onToggleLost,
+  psnr,
+  mse,
 }: ShareCardProps) {
   const filename = `share_${index}_of_${total}_k${threshold}.png`;
   const sizeKb = (blob.size / 1024).toFixed(1);
@@ -67,14 +71,24 @@ export default function ShareCard({
               {filename}
             </p>
           </div>
-          <p className="mt-0.5 text-[11px] text-zinc-500">
-            {sizeKb} KB · PNG Lossless
+          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
+            <span>{sizeKb} KB · PNG</span>
+            {psnr !== undefined && (
+              <span className="rounded bg-blue-50 px-1.5 py-0.2 text-[10px] font-medium text-blue-700 border border-blue-100/80">
+                PSNR: {psnr} dB
+              </span>
+            )}
+            {mse !== undefined && (
+              <span className="rounded bg-zinc-100 px-1.5 py-0.2 text-[10px] text-zinc-600">
+                MSE: {mse}
+              </span>
+            )}
             {isLost && (
-              <span className="ml-1.5 font-medium text-red-600">
+              <span className="font-medium text-red-600">
                 (Disimulasikan Hilang)
               </span>
             )}
-          </p>
+          </div>
         </div>
 
         {/* Tombol Aksi */}

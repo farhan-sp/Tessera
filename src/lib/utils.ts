@@ -53,8 +53,8 @@ export function parseHeader(bytes: Uint8Array): EmbedHeader | null {
   const n = bytes[6];
   const k = bytes[7];
   const x = bytes[8];
-  const dataLength =
-    (bytes[9] << 24) | (bytes[10] << 16) | (bytes[11] << 8) | bytes[12];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const dataLength = view.getUint32(9, false);
 
   if (n < 2 || k < 2 || k > n || x < 1 || x > n || dataLength <= 0) return null;
 
@@ -88,6 +88,7 @@ export interface PayloadMeta {
   type: "text" | "image";
   filename?: string;
   mimeType?: string;
+  sha256?: string;
 }
 
 /** Membungkus metadata + data menjadi satu payload byte array */
@@ -104,8 +105,14 @@ export function wrapPayload(meta: PayloadMeta, data: Uint8Array): Uint8Array {
 
 /** Membuka payload menjadi metadata + data */
 export function unwrapPayload(payload: Uint8Array): { meta: PayloadMeta; data: Uint8Array } {
-  const view = new DataView(payload.buffer);
+  if (payload.length < 4) {
+    throw new Error("Payload tidak valid: ukuran terlalu kecil");
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const metaLen = view.getUint32(0, false);
+  if (metaLen === 0 || 4 + metaLen > payload.length) {
+    throw new Error("Payload tidak valid: panjang metadata rusak");
+  }
   const metaBytes = payload.slice(4, 4 + metaLen);
   const meta: PayloadMeta = JSON.parse(new TextDecoder().decode(metaBytes));
   const data = payload.slice(4 + metaLen);

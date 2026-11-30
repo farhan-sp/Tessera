@@ -5,6 +5,9 @@ import { CheckCircle2, XCircle, Play, ChevronDown, ChevronUp, Loader2 } from "lu
 import { combine, type Share } from "@/lib/shamir";
 import { extractShare } from "@/lib/steganography";
 import { unwrapPayload, uint8Equal, subsets } from "@/lib/utils";
+import { computeSHA256Hex } from "@/lib/metrics";
+
+const MAX_EXHAUSTIVE_N = 10;
 
 interface ResiliencyTestProps {
   pngBlobs: { x: number; blob: Blob }[];
@@ -42,35 +45,38 @@ export default function ResiliencyTest({ pngBlobs, threshold }: ResiliencyTestPr
       for (let size = 1; size <= n; size++) {
         const combos = subsets(extracted, size);
         setProgress(`Menguji kombinasi subset (${size}/${n})...`);
+        await new Promise((resolve) => setTimeout(resolve, 0));
 
         for (const combo of combos) {
           const indices = combo.map((c) => c.x);
+          const ref = combo[0];
           try {
-            const ref = combo[0];
             for (const c of combo.slice(1)) {
               if (!uint8Equal(c.setId, ref.setId)) throw new Error("ID set tidak cocok");
             }
 
-            if (combo.length < ref.k) {
-              allResults.push({
-                indices,
-                success: false,
-                error: `Bagian kurang (${combo.length}/${ref.k})`,
-              });
-              continue;
-            }
-
             const shares: Share[] = combo.map((c) => ({ x: c.x, y: c.data }));
             const payload = combine(shares);
-            const { meta } = unwrapPayload(payload);
-            if (!meta.type) throw new Error("Format payload rusak");
+            const { meta, data } = unwrapPayload(payload);
+            if (meta.type !== "text" && meta.type !== "image") {
+              throw new Error("Format payload rusak");
+            }
+            if (meta.sha256) {
+              const recHash = await computeSHA256Hex(data);
+              if (recHash !== meta.sha256) throw new Error("Hash SHA-256 tidak cocok");
+            }
 
             allResults.push({ indices, success: true });
           } catch (e) {
             allResults.push({
               indices,
               success: false,
-              error: e instanceof Error ? e.message : String(e),
+              error:
+                combo.length < ref.k
+                  ? `Terkunci (${combo.length}/${ref.k})`
+                  : e instanceof Error
+                  ? e.message
+                  : String(e),
             });
           }
         }
@@ -88,6 +94,7 @@ export default function ResiliencyTest({ pngBlobs, threshold }: ResiliencyTestPr
   if (pngBlobs.length === 0) return null;
 
   const totalCombinations = Math.pow(2, pngBlobs.length) - 1;
+  const isTooManyShares = pngBlobs.length > MAX_EXHAUSTIVE_N;
   const successes = results?.filter((r) => r.success).length ?? 0;
   const failures = results?.filter((r) => !r.success).length ?? 0;
 
@@ -130,14 +137,21 @@ export default function ResiliencyTest({ pngBlobs, threshold }: ResiliencyTestPr
       {isOpen && (
         <div className="border-t border-zinc-200/80 p-4 space-y-4 bg-white">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <p className="text-xs text-zinc-600 leading-relaxed max-w-md">
-              Sistem mengekstrak bit LSB langsung dari gambar PNG hasil, lalu menguji apakah setiap
-              kombinasi $\ge K$ pulih sempurna dan $&lt; K$ gagal total.
-            </p>
+            <div className="space-y-1 max-w-md">
+              <p className="text-xs text-zinc-600 leading-relaxed">
+                Sistem mengekstrak bit LSB langsung dari gambar PNG hasil, lalu menguji apakah setiap
+                kombinasi ≥ K pulih sempurna dan &lt; K gagal total.
+              </p>
+              {isTooManyShares && (
+                <p className="text-[11px] text-amber-700 font-medium">
+                  Uji semua kombinasi (2ⁿ - 1) dibatasi hingga N ≤ {MAX_EXHAUSTIVE_N} agar browser tidak hang. Gunakan Simulasi Kehilangan di atas untuk N &gt; {MAX_EXHAUSTIVE_N}.
+                </p>
+              )}
+            </div>
             <button
               type="button"
               onClick={runTest}
-              disabled={loading}
+              disabled={loading || isTooManyShares}
               className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white transition-all hover:bg-zinc-800 disabled:opacity-50 flex-shrink-0"
             >
               {loading ? (

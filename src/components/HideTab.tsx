@@ -1,11 +1,10 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import {
   FileText,
   Image as ImageIcon,
   Shield,
-  Download,
   Archive,
   RefreshCw,
   AlertCircle,
@@ -29,11 +28,23 @@ import {
 } from "@/lib/utils";
 import ShareCard from "./ShareCard";
 import ResiliencyTest from "./ResiliencyTest";
+import EvaluationPanel, { type EvaluationData } from "./EvaluationPanel";
+import {
+  calculateShannonEntropy,
+  computeSHA256Hex,
+  calculateBitErrorRate,
+  calculateLevenshteinAndCER,
+} from "@/lib/metrics";
+
+const MAX_BYTES = 256 * 1024; // 256 KB
 
 interface ShareResult {
   x: number;
   blob: Blob;
   url: string;
+  psnr?: number;
+  mse?: number;
+  entropy?: number;
 }
 
 export default function HideTab() {
@@ -57,14 +68,33 @@ export default function HideTab() {
   const [currentSetId, setCurrentSetId] = useState<string>("");
   const [lostIndices, setLostIndices] = useState<Set<number>>(new Set());
 
+  // Evaluasi kuantitatif
+  const [evalData, setEvalData] = useState<EvaluationData | null>(null);
+  const blobUrlsRef = useRef<string[]>([]);
+  const originalDataRef = useRef<{
+    rawData: Uint8Array;
+    text: string;
+    type: "text" | "image";
+    sha256: string;
+  } | null>(null);
+
+  const revokeBlobUrls = useCallback(() => {
+    for (const url of blobUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    blobUrlsRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => revokeBlobUrls();
+  }, [revokeBlobUrls]);
+
   // Simulasi pemulihan cepat in-memory
   const [testResult, setTestResult] = useState<{
     status: "success" | "error";
     message: string;
     content?: string;
   } | null>(null);
-
-  const MAX_BYTES = 256 * 1024; // 256 KB
 
   // Presets cepat untuk UX sederhana
   const applyPreset = (presetN: number, presetK: number) => {
@@ -87,6 +117,7 @@ export default function HideTab() {
 
   const handleHide = useCallback(async () => {
     setError("");
+    revokeBlobUrls();
     setResults([]);
     setLostIndices(new Set());
     setTestResult(null);
@@ -107,6 +138,16 @@ export default function HideTab() {
         meta = { type: "image", filename: secretFile.name, mimeType: secretFile.type };
       }
 
+      // Hitung SHA-256 asli untuk validasi integritas
+      const sha256 = await computeSHA256Hex(rawData);
+      meta.sha256 = sha256;
+      originalDataRef.current = {
+        rawData,
+        text: secretType === "text" ? secretText : "",
+        type: secretType,
+        sha256,
+      };
+
       const payload = wrapPayload(meta, rawData);
       if (payload.length > MAX_BYTES) {
         throw new Error(
@@ -126,21 +167,50 @@ export default function HideTab() {
           : null;
 
       const shareResults: ShareResult[] = [];
+      let totalPsnr = 0;
+      let totalMse = 0;
+      let totalEntropy = 0;
+
       for (let i = 0; i < shares.length; i++) {
         setProgress(`Menyisipkan LSB ke gambar ${i + 1} dari ${n}...`);
-        const blob = await embedShare(coverBlob, shares[i], n, k, setId);
+        const entropy = calculateShannonEntropy(shares[i].y);
+        const { blob, metrics } = await embedShare(coverBlob, shares[i], n, k, setId);
         const url = URL.createObjectURL(blob);
-        shareResults.push({ x: shares[i].x, blob, url });
+        blobUrlsRef.current.push(url);
+        shareResults.push({
+          x: shares[i].x,
+          blob,
+          url,
+          psnr: metrics.psnr,
+          mse: metrics.mse,
+          entropy,
+        });
+        totalPsnr += metrics.psnr;
+        totalMse += metrics.mse;
+        totalEntropy += entropy;
       }
 
       setResults(shareResults);
+      setEvalData({
+        title: "Tolak Ukur Model Steganografi & Secret Sharing",
+        stego: {
+          avgPsnr: Number((totalPsnr / shares.length).toFixed(2)),
+          avgMse: Number((totalMse / shares.length).toFixed(4)),
+          shareCount: shares.length,
+        },
+        shamir: {
+          k,
+          n,
+          avgEntropy: Number((totalEntropy / shares.length).toFixed(4)),
+        },
+      });
       setProgress("");
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
-  }, [secretType, secretText, secretFile, showCoverOption, coverFile, n, k]);
+  }, [secretType, secretText, secretFile, showCoverOption, coverFile, n, k, revokeBlobUrls]);
 
   // Unduh semua gambar sebagai ZIP
   const handleDownloadAllZip = async () => {
@@ -161,8 +231,25 @@ export default function HideTab() {
     if (activeResults.length < k) {
       setTestResult({
         status: "error",
-        message: `GAGAL dengan ${activeResults.length} gambar tersisa: Butuh minimal ${k} bagian unik, hanya tersedia ${activeResults.length}.`,
+        message: `GAGAL dengan ${activeResults.length} gambar tersisa: Butuh minimal ${k} bagian unik, hanya tersedia ${activeResults.length}. Sesuai teori Shamir: data terkunci total.`,
       });
+      setEvalData((prev) => (prev ? {
+        ...prev,
+        title: "Tolak Ukur Model (Simulasi Pecahan di Bawah Ambang K)",
+        shamir: {
+          ...prev.shamir!,
+          usedShares: activeResults.length,
+        },
+        fidelity: {
+          isExactMatch: false,
+          binary: {
+            ber: 100,
+            totalBits: originalDataRef.current?.rawData ? originalDataRef.current.rawData.length * 8 : 0,
+            errorBits: originalDataRef.current?.rawData ? originalDataRef.current.rawData.length * 8 : 0,
+            isExactMatch: false,
+          },
+        },
+      } : null));
       return;
     }
 
@@ -182,6 +269,35 @@ export default function HideTab() {
         textPreview = new TextDecoder().decode(data);
       } else {
         textPreview = `[Gambar: ${meta.filename || "file"} - ${formatBytes(data.length)}]`;
+      }
+
+      // Hitung metrik kesamaan data (Fidelity)
+      const orig = originalDataRef.current;
+      if (orig) {
+        const recoveredSha256 = await computeSHA256Hex(data);
+        const binaryMetrics = calculateBitErrorRate(orig.rawData, data);
+        let textMetrics = undefined;
+        if (orig.type === "text") {
+          textMetrics = calculateLevenshteinAndCER(orig.text, textPreview);
+        }
+
+        const isExactMatch = binaryMetrics.isExactMatch && recoveredSha256 === orig.sha256;
+
+        setEvalData((prev) => (prev ? {
+          ...prev,
+          title: "Tolak Ukur Lengkap (Steganografi, Shamir, & Kesamaan Data)",
+          shamir: {
+            ...prev.shamir!,
+            usedShares: activeResults.slice(0, k).length,
+          },
+          fidelity: {
+            isExactMatch,
+            sha256Original: orig.sha256,
+            sha256Recovered: recoveredSha256,
+            binary: binaryMetrics,
+            text: textMetrics,
+          },
+        } : null));
       }
 
       setTestResult({
@@ -498,9 +614,14 @@ export default function HideTab() {
                 blob={r.blob}
                 isLost={lostIndices.has(r.x)}
                 onToggleLost={handleToggleLost}
+                psnr={r.psnr}
+                mse={r.mse}
               />
             ))}
           </div>
+
+          {/* Panel Evaluasi Metrik Terintegrasi */}
+          {evalData && <EvaluationPanel data={evalData} />}
 
           {/* Panel Simulasi Kehilangan & Pemulihan Langsung */}
           <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 space-y-3">
@@ -555,6 +676,7 @@ export default function HideTab() {
 
           {/* Uji Ketahanan Lengkap Semua Kombinasi */}
           <ResiliencyTest
+            key={currentSetId}
             pngBlobs={results.map((r) => ({ x: r.x, blob: r.blob }))}
             threshold={k}
           />
